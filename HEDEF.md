@@ -207,6 +207,39 @@ geçen/kalan testler aynıydı. Sebep yukarıda: `pairs` sırası.
 
 ---
 
+## Son durum (2026-12-13, çıtaya ulaşıldı)
+
+Yapılan her değişiklik ve nedeni: `DEGISIKLIKLER.md`. Bulunan her hata kalıcı bir teste dönüştü (`tests/kalici/K01–K08`);
+her biri düzeltme geri alınınca kalıyor.
+
+`lua tests/run_all.lua` art arda 3 kez (commit'lenmiş kodla, çalışma ağacı temiz):
+
+| Test | Koşu 1 | Koşu 2 | Koşu 3 |
+|---|---|---|---|
+| 01 Kamera sallama (stres değişimi) | %0.3 | %1.1 | %0.2 |
+| 02 Boşa ateş (beceri kontrol / boşa ateş) | 63.8 / 65.4 | 64.4 / 64.7 | 64.3 / 65.4 |
+| 03 Can sömürüsü (1'i aşan koruma) | 0 | 0 | 0 |
+| 04 Git-gel (doğma / yakına gelen, kontrol → git-gel) | 495→532 / 623→649 | 521→517 / 664→649 | 539→538 / 693→692 |
+| 05 Kamp (tek kapılı oyun) | 0 | 0 | 0 |
+| 06 Gözü önünde doğma | 0 / 2230 | 0 / 2150 | 0 / 2224 |
+| 07 Her şeyi bilen zombi | 0 | 0 | 0 |
+| 08 Işınlanma | 0 | 0 | 0 |
+| 09 Kenar durumları (Lua hatası / dönmeyen sürü) | 0 / 0 | 0 / 0 | 0 / 0 |
+| 10 Performans (karede en çok iz, sınır 60) | 50 | 50 | 50 |
+| K01–K08 | geçti | geçti | geçti |
+| 11 glualint | 0 hata, 4 uyarı | 0 hata, 4 uyarı | 0 hata, 4 uyarı |
+| **SONUC** | **20 test, 0 hata, 4 uyarı** | **20 test, 0 hata, 4 uyarı** | **20 test, 0 hata, 4 uyarı** |
+
+Sağlamlık (sonuçlar `pairs` sırası yüzünden koşudan koşuya değiştiği için ayrıca ölçüldü, aynı kodla):
+09, 06, 05, 04, 03 ve K08 16'şar koşu, 01, 02, 07, 08 ve 10 8'er koşu: hiçbirinde hata yok. Test 9'un D bölümü
+ayrıca 1200 farklı tohumla oynatıldı: 0 hata (SLOT_HOLD düzeltmesinden önce 1 hata vardı).
+
+Ölçüler gevşetilmedi: `git diff 83d68b9 -- tests/kandirma tests/temel tests/run_all.lua tests/lib/sim.lua tests/lib/bots.lua tests/lib/map.lua`
+boş. `tests/lib/world.lua` yalnızca GMod'a uygunluk için değişti: her karede `Think` hook'u çağrılıyor ve kilitlenme
+denetimi coroutine'lerin içine de giriyor (bu denetimi sıkılaştırır).
+
+---
+
 ## Açık Sorunlar
 
 Bir test 3 farklı düzeltme denemesinden sonra hâlâ kalıyorsa buraya yazılır:
