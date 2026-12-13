@@ -7,4 +7,11 @@
 	Bu listeden test silinmez.
 ]]
 return {
+	"K01_kenar_gorunurlugu",
+	"K02_duvara_ates_beceri",
+	"K03_iz_butcesi",
+	"K04_bilgisiz_adim",
+	"K05_yuruyen_oyuncu_tehdit",
+	"K06_olum_dinlenmesi",
+	"K07_gidip_gelen_iz",
 }

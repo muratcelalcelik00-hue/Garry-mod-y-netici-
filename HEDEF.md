@@ -53,29 +53,51 @@ Eklenti iki sunucu dosyasından oluşur. İkisi de `BMSZS` adlı ortak tablo üz
 - El feneri (ışın 1800 birimden görülür), kan izi (yaralının bıraktığı iz koklanır), sürü takibi (yürüyen zombinin
   peşine yakındakiler takılır), hafıza (avını kaybeden zombi son gördüğü yere gider, kapalı kapının önünde bekler).
 - İçinde eski bir yönetici (`TickDirector`) de vardır; Yönetici 3.0 yüklüyse (`BMSZS.D3`) devre dışı kalır.
-- Yönetici 3.0'a `BMSZS.Noise, GetZombies, Free, Send, GoTo, Ground, Scatter, ClearSpot, SeenByAnyPlayer,
-  PickZombieClass, IsOurZombie, Debug` işlevlerini açar; `BMSZS.OnNoise` ve `BMSZS.OnStuck` ile ondan haber alır.
+- **İz bütçesi ve işler:** iki dosyanın bütün izleri (`TraceLine/TraceHull`) tek bir kare bütçesinden geçer
+  (`TRACE_CAP = 50`). Uzun aramalar (doğma yeri, dalga) **iş** (coroutine) olarak çalışır; bütçe bitince bir sonraki
+  kareyi bekler (`Think` hook'u işleri sürdürür, 15 sn'yi geçen iş bırakılır). İş dışındaki bir istek bütçe yoksa `nil`
+  alır ve güvenli tarafı seçer (görüldü / yer temiz değil / tepki bir kare sonra).
+- **Görüş denetimi** (`OpenLine`, `SeenByAnyPlayer`): oyuncunun gözünden gövdenin merkezine (3 yükseklik), dört yanına
+  (bel hizası, ±14) ve görüşe dik iki kenarına (±20, ayak ve baş hizası) bakar; oyuncu başına en çok 11 iz.
+  700 birimden yakın her yer görülmüş sayılır.
+- Yönetici 3.0'a `BMSZS.Noise, GetZombies, Free, Send, GoTo, Ground, Scatter, ClearSpot, SeenByAnyPlayer, OpenLine,
+  Trace, TraceLeft, WaitBudget, NoYield, StartJob, PickZombieClass, IsOurZombie, Debug` işlevlerini açar;
+  `BMSZS.OnNoise` ve `BMSZS.OnStuck` ile ondan haber alır.
+- **Bilgisiz adımlar:** hiçbir şey görmemiş/duymamış bir zombinin emri (arama noktası, başka bir zombinin peşine
+  takılma) zombinin o anki yerinden en çok 380 birimdir (`Step`). Uzun yürüyüş yalnızca zombinin kendisinin duyduğu
+  ya da gördüğü bir şeye olur.
 
 **Yönetici 3.0 — `lua/autorun/server/bms_zombie_senses_director3.lua`**
-- **Oyuncu profili** (0,5 sn'de bir): can, mermi, son hasar, gerçekten yaklaşan zombiler (`threat`), kaç yönden
-  sarıldığı (`cornered`), panik (zombi yakınken çok ateş az isabet), son 60 sn'lik iz (`trail`), kamp (50 sn
-  boyunca 350 birim içinde), bakış yönü istatistiği (kör nokta). Bunlardan 0–100 arası **stres** hesaplanır.
-  10 sn'de bir **beceri** (isabet, öldürme, alınan hasar; oyunlar arası hatırlanır).
+- **Oyuncu profili** (0,5 sn'de bir): can, mermi, son hasar, gerçekten yaklaşan zombiler (`threat`: zombinin **kendi**
+  adımları oyuncuya doğruysa ya da düşmanı bu oyuncuysa; oyuncunun kendi yürümesi sayılmaz), kaç yönden sarıldığı
+  (`cornered`), panik (zombi yakınken çok ateş az isabet; yalnızca bir zombiye nişan alınmış atışlar sayılır), son 60 sn'lik
+  iz (`trail`), kamp (50 sn boyunca 350 birim içinde), bakış yönü istatistiği (kör nokta). Bunlardan 0–100 arası **stres**
+  hesaplanır: yalnızca şu an olanlar (hasar, tehdit, panik, sarılma, mermi); can seviyesi bir olay değil bir durum
+  olduğu için strese girmez. 10 sn'de bir **beceri** (isabet, öldürme, alınan hasar; oyunlar arası hatırlanır).
 - **Gerilim eğrisi**: `calm → build → peak → release → calm`. Zorluk modu (Kolay/Normal/Zor/Kabus) zirve yüksekliği,
-  süreler ve dalga büyüklüğünü belirler. Zirve hedefi beceri ve son yenilgilerle ayarlanır.
+  süreler ve dalga büyüklüğünü belirler (sakinlik Normal'de 30–45 sn). Zirve hedefi beceri ve son yenilgilerle ayarlanır.
 - **Karar** (1 sn'de bir): en stresli oyuncu güvenliği, en sakin oyuncu baskıyı belirler. Stres hedefin altındaysa
-  bir baskı eylemi seçilir: `drift` (var olan zombiler oyuncunun bölgesine yürür), `spawn` (kör noktada doğurma),
-  `ambush` (koşanın önüne), `wave` (uzakta toplanan, önce inleyen sürü), `outage` (yakın patlamadan sonra elektrik
-  kesintisi), `campbreak` (kampçıya arkadan, kapı varsa zorlayarak), `elite` (HEV zombi). Yakın zamanda kullanılan
-  eylemin ağırlığı düşer. Üstündeyse ya da biri ölmek üzereyse **rahatlama**: oyuncuyu hiç görmemiş yönetici
-  zombileri dağılır. Ölümden sonra 90 sn baskı yok.
-- **Doğma yeri**: 900–2600 birim uzak, oyuncunun son 60 sn'lik yolundan 600 birim uzak, o yoldan görülmeyen,
-  `SeenByAnyPlayer` ile görülmeyen, navmesh'te oyuncuya bağlı nokta; açık alanda 3500+ birim uzakta ve arkada.
-  Arama başına 120 iz bütçesi. İyi doğma yerleri harita hafızasında (`data/bmszs/<harita>.json`) tutulur.
-- **Gönderme**: yönetici zombileri `RoamGoal` ile oyuncunun 8 sn önceki yerine (750 birim saçılmayla) ya da son
-  duyulan kavgaya gönderir; hedef oyuncuya 350 birimden yakınsa dışarı itilir.
+  bir baskı eylemi seçilir: `drift` (son kavgayı gerçekten duyabilecek boştaki zombiler oraya bakmaya gider), `spawn`
+  (kör noktada doğurma), `ambush` (koşanın önüne), `wave` (uzakta toplanan, önce inleyen sürü), `outage` (yakın
+  patlamadan sonra elektrik kesintisi), `campbreak` (kampçının dört yanından denenir, en az iki yönden, 650–1100
+  birimde görünmeden doğar ve birkaç kısa ayak dolaşır), `elite` (HEV zombi). Her eylem bir iş olarak çalışır, aynı
+  anda tek eylem; eylem başlarken boş olan yer kadar zombi planlar ve sınır dolunca planın kalanı düşer. Yakın zamanda
+  kullanılan eylemin ağırlığı düşer. Üstündeyse ya da biri ölmek üzereyse **rahatlama**: oyuncuyu hiç görmemiş
+  yönetici zombileri bulundukları yerde dağılır (oyuncunun yerini bilmedikleri için "ondan uzağa" değil).
+- **Can ve ölüm:** ölmek üzere olan ve tehlikedeki oyuncuya **bir** dinlenme (en çok 25 sn); yeni dinlenme ancak
+  bir dakika sağlıklı kaldıktan sonra. Canı 150 sn'den uzun süre %40'ın altında kalan oyuncu sağlıklı gibi sayılır.
+  Ölümden sonra 45 sn baskı yok; ama tekrar tekrar ölmek (yeniden doğmak bedava) yeni dinlenme, daha alçak zirve ya da
+  beceri düşüşü kazandırmaz: bunlar da ancak bir dakika sağlıklı kaldıktan sonra yeniden sayılır.
+- **Doğma yeri**: 900–2600 birim uzak, oyuncunun son 60 sn'lik yolundan 600 birim uzak, o yoldan görülmeyen (yolun her
+  40'lık hücresinden bir kez bakılır), `SeenByAnyPlayer` ile görülmeyen, navmesh'te oyuncuya bağlı nokta; açık alanda
+  3500+ birim uzakta ve arkada (o da gövdenin bütün noktalarıyla denetlenir). Doğurma anında, aynı karede bütün bakış
+  bir daha yapılır. İyi doğma yerleri harita hafızasında (`data/bmszs/<harita>.json`) tutulur.
+- **Gönderme**: yönetici zombileri yalnızca kendilerinin bilebileceği yere gider (`RoamGoal`): son 20 sn içinde
+  duyabilecekleri bir kavga varsa oraya, yoksa bulundukları yerin 120–280 birim çevresine. Oyuncunun yeri hiç kullanılmaz.
 - **Kapılar/elektrik**: kapalı kapıya takılan zombi kapıyı yumruklayıp açar; patlamadan sonra ışıklar titreyip söner.
-- **Temizlik**: 90 sn'den eski, kimseyi görmemiş, 4500 birimden uzak ve görünmeyen yönetici zombileri silinir.
+- **Temizlik**: kimseyi görmemiş yönetici zombileri, kimse onları görmüyorsa silinir: 60 sn'den eski ve 4500 birimden
+  uzak olanlar; ya da 60 sn'de kimseyi bulamamış ve her oyuncudan 1500 birimden uzak olanlar (sessiz bir oyuncu sınırı
+  kayıp zombilerle doldurup yöneticiyi donduramasın diye).
 
 ---
 
@@ -104,8 +126,8 @@ BMSZS_LOG=1 ...                    # eklentinin print çıktısı stderr'e
 
 **Nasıl çalışır:** Her oyun tamamen ayrıdır. Dünya kurulur (harita zombileri, botlar), sonra eklentinin dört dosyası
 GMod'daki yükleme sırasıyla (ortak → istemci (CLIENT=false, hemen döner) → `bms_zombie_senses.lua` →
-`..._director3.lua`) o oyuna özel yeni bir ortama yüklenir. Kare döngüsü: botlar → zombi yapay zekâsı → zamanlayıcılar →
-kare sonu silmeler. Kare süresi 0,1 sn; performans testinde gerçek sunucu gibi 1/66 sn. Eklentinin `math.random`'ı
+`..._director3.lua`) o oyuna özel yeni bir ortama yüklenir. Kare döngüsü: botlar → zombi yapay zekâsı → `Think` hook'u
+(GMod'daki gibi her kare) → zamanlayıcılar → kare sonu silmeler. Kilitlenme denetimi eklentinin coroutine'lerinde de çalışır. Kare süresi 0,1 sn; performans testinde gerçek sunucu gibi 1/66 sn. Eklentinin `math.random`'ı
 oyun tohumuyla başlar; dünyanın kendi rastgele üreteci ayrıdır (eklentiye dokunmaz). Yine de sonuçlar çalıştırmadan
 çalıştırmaya biraz oynar: eklenti zombileri varlık anahtarlı tablolarda `pairs` ile dolaşıyor ve bu sıra (GMod'da da
 olduğu gibi) bellek adresine bağlı. Bu yüzden ölçüler tek oyuna değil 30 oyunun toplamına ya da her oyuna ayrı ayrı

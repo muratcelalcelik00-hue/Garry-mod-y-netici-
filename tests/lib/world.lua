@@ -334,13 +334,14 @@ end
 
 function Game:installInstrHook()
 	local G = self
-	debug.sethook(function()
+	G.instrHookFn = function()
 		G.instr = G.instr + 1
 		if G.instr > G.instrLimit and G.depth > 0 then
 			G.instr = -1e12
 			error(KILIT, 2)
 		end
-	end, "", 1000)
+	end
+	debug.sethook(G.instrHookFn, "", 1000)
 end
 
 function Game:removeInstrHook() debug.sethook() end
@@ -852,6 +853,14 @@ function Game:buildEnv()
 	end
 	env.unpack = unpack
 	env._G = env
+	-- Lua 5.1: hook'lar coroutine'lere gecmez; kilitlenme denetimi coroutine icinde de calissin
+	local co = shallowCopy(coroutine)
+	co.create = function(f)
+		local c = coroutine.create(f)
+		if G.instrHookFn then debug.sethook(c, G.instrHookFn, "", 1000) end
+		return c
+	end
+	env.coroutine = co
 	env.string = string
 	local m = shallowCopy(math)
 	m.Rand = function(a, b) return a + (b - a) * math.random() end
@@ -1490,6 +1499,7 @@ function Game:step()
 	for _, z in ipairs(self.npcs) do
 		if z._valid and z._spawned then self:zombieThink(z, dt) end
 	end
+	self:runHook("Think") -- GMod her sunucu karesinde Think cagirir
 	self:runTimers()
 	-- kare sonunda silinenler
 	if #self.removeQueue > 0 then

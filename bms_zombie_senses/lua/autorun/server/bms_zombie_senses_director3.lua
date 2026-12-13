@@ -32,10 +32,10 @@ end
 
 -- Zorluk modlari: gerilimin ne kadar yukselecegi, zirvenin suresi, sakinligin uzunlugu, dalga buyuklugu
 local MODES = {
-	[1] = {name = "Kolay", peak = 42, build = {90, 150}, hold = {6, 10}, calm = {70, 110}, wave = 3, spawnEvery = 14, protect = 0.4},
-	[2] = {name = "Normal", peak = 62, build = {70, 120}, hold = {10, 18}, calm = {45, 80}, wave = 5, spawnEvery = 10, protect = 0.3},
-	[3] = {name = "Zor", peak = 78, build = {55, 95}, hold = {14, 24}, calm = {30, 60}, wave = 7, spawnEvery = 7, protect = 0.22},
-	[4] = {name = "Kabus", peak = 92, build = {40, 75}, hold = {18, 30}, calm = {20, 40}, wave = 9, spawnEvery = 5, protect = 0.15},
+	[1] = {name = "Kolay", peak = 42, build = {90, 150}, hold = {6, 10}, calm = {45, 70}, wave = 3, spawnEvery = 14, protect = 0.4},
+	[2] = {name = "Normal", peak = 62, build = {70, 120}, hold = {10, 18}, calm = {30, 45}, wave = 5, spawnEvery = 10, protect = 0.3},
+	[3] = {name = "Zor", peak = 78, build = {55, 95}, hold = {14, 24}, calm = {20, 35}, wave = 7, spawnEvery = 7, protect = 0.22},
+	[4] = {name = "Kabus", peak = 92, build = {40, 75}, hold = {18, 30}, calm = {15, 25}, wave = 9, spawnEvery = 5, protect = 0.15},
 }
 local function Mode() return MODES[math_Clamp(CV.director_mode:GetInt(), 1, 4)] end
 
@@ -157,8 +157,24 @@ local function AmmoFraction(ply)
 	return math_Clamp((clip + reserve) / (maxClip * 4), 0, 1)
 end
 
+-- Only shots aimed at a zombie say anything about aim or panic. Bullets into a wall with nothing in
+-- front of the gun are not misses: otherwise wasting ammo on a wall would make the director go easy.
+local function AimedAtZombie(ply, data)
+	if not BMSZS.GetZombies then return false end
+	local src = (data and data.Src) or ply:EyePos()
+	local dir = (data and data.Dir) or ply:GetAimVector()
+	for z in pairs(BMSZS.GetZombies()) do
+		if IsValid(z) and z:Health() > 0 then
+			local to = z:WorldSpaceCenter() - src
+			local d = to:Length()
+			if d > 1 and d < 3000 and dir:Dot(to) / d > 0.97 then return true end
+		end
+	end
+	return false
+end
+
 hook.Add("EntityFireBullets", "BMSZS3_Shots", function(ent, data)
-	if IsValid(ent) and ent:IsPlayer() then
+	if IsValid(ent) and ent:IsPlayer() and AimedAtZombie(ent, data) then
 		local p = GetProf(ent)
 		p.shots = p.shots + 1
 		p.sprayShots = p.sprayShots + 1
@@ -189,6 +205,10 @@ end)
 hook.Add("PlayerDeath", "BMSZS3_Death", function(ply)
 	if not IsValid(ply) then return end
 	local p = GetProf(ply)
+	-- Respawning is free: only a death after a minute in good health makes the director back off.
+	-- Dying again and again while keeping health low on purpose buys no new rest and no easier peaks.
+	if p.deathRestUsed then return end
+	p.deathRestUsed = true
 	p.diedRecently = (p.diedRecently or 0) + 1
 	-- deaths close together are one defeat
 	if CurTime() - (p.lastDeath or -999) > 20 then
@@ -212,6 +232,13 @@ local function UpdateProfile(ply, dt)
 	local p = GetProf(ply)
 	local now = CurTime()
 	p.hp = math_Clamp(ply:Health() / math.max(1, ply:GetMaxHealth()), 0, 1)
+	-- Low health is a reason to go easy only for a while. Whoever stays below 40% for more than 150 s
+	-- (on purpose or not) is treated like a healthy player again; dying and respawning does not reset it.
+	if p.hp < 0.4 then p.lowTime = (p.lowTime or 0) + dt else p.lowTime = math.max(0, (p.lowTime or 0) - dt * 0.25) end
+	p.chronic = p.lowTime > 150
+	-- the one rest for being nearly dead is given again only after a minute in good health
+	if p.hp >= 0.6 then p.okTime = (p.okTime or 0) + dt else p.okTime = 0 end
+	if p.okTime > 60 then p.reliefUsed = nil p.deathRestUsed = nil end
 	p.ammo = AmmoFraction(ply)
 	p.recentDmg = p.recentDmg * math.exp(-dt / 12) -- fades over ~12 s
 
@@ -221,18 +248,20 @@ local function UpdateProfile(ply, dt)
 	local pos = ply:GetPos()
 	local near, threat = 0, 0
 	local sides = {}
-	-- "is it coming at me?" is judged by the distance shrinking between two looks (NPC velocity is not
-	-- reliable in GMod), or by the zombie having this player as its enemy
-	p.zdist = p.zdist or setmetatable({}, {__mode = "k"})
+	-- "is it coming at me?" is judged by the zombie's own steps toward the player between two looks
+	-- (NPC velocity is not reliable in GMod), or by the zombie having this player as its enemy.
+	-- The player's own walking does not count: walking up to a zombie that stands still is not a threat
+	-- coming at him, and walking back and forth must not fake one.
+	p.zpos = p.zpos or setmetatable({}, {__mode = "k"})
 	for z in pairs(BMSZS.GetZombies()) do
 		if IsValid(z) and z:Health() > 0 then
 			local zp = z:GetPos()
 			local d = zp:Distance(pos)
-			local prev = p.zdist[z]
-			p.zdist[z] = d
+			local prev = p.zpos[z]
+			p.zpos[z] = zp
 			if d < 1500 then
 				local toMe = (pos - zp):GetNormalized()
-				local closing = (prev and prev - d > 15 * dt) or z:GetVelocity():Dot(toMe) > 20 or (IsValid(z:GetEnemy()) and z:GetEnemy() == ply)
+				local closing = (prev and (zp - prev):Dot(toMe) > 15 * dt) or z:GetVelocity():Dot(toMe) > 20 or (IsValid(z:GetEnemy()) and z:GetEnemy() == ply)
 				local w = (d < 150 and 1) or (d < 400 and 0.6) or (d < 700 and 0.3) or 0.08
 				if not closing and d > 150 then w = w * 0.3 end -- a zombie that is not coming is not a threat yet
 				threat = threat + w
@@ -278,10 +307,10 @@ local function UpdateProfile(ply, dt)
 	p.look[s] = p.look[s] + dt
 	Mem.look[s] = (Mem.look[s] or 0) + dt * 0.1
 
-	-- stress 0..100
-	-- what is happening right now weighs most; low health only adds a little, since without
-	-- regeneration a hurt player would otherwise stay "stressed" forever and nothing would happen again
-	local raw = 12 * (1 - p.hp) + 30 * math.min(1, p.recentDmg / 40) + 30 * math.min(1, threat / 3)
+	-- stress 0..100: only what is happening right now. Health is a state, not an event: without
+	-- regeneration a hurt player would otherwise stay "stressed" forever (and reach every peak early,
+	-- earning rest without a fight). Being hit is already counted by recentDmg.
+	local raw = 30 * math.min(1, p.recentDmg / 40) + 30 * math.min(1, threat / 3)
 		+ 10 * p.panic + 10 * p.cornered + 6 * (1 - p.ammo) + ((BMSZS.LightsOut and 2) or 0)
 	p.rawStress = raw
 	p.stress = p.stress + (raw - p.stress) * math.min(1, dt * 0.8)
@@ -302,6 +331,17 @@ end
 
 -- danger right now: hit recently, or zombies really closing in
 local function InDanger(p) return (p.recentDmg or 0) > 4 or (p.threat or 0) > 0.6 end
+
+-- Someone close to dying and in trouble gets ONE rest (at most 25 s). Keeping health low on purpose
+-- does not buy another one: it comes back only after a minute in good health.
+local function NeedsProtect(p, M, now)
+	local need = (p.hp < M.protect and InDanger(p)) or (p.hp < M.protect + 0.2 and p.stress > 55)
+	if not need or p.chronic then return false end
+	if p.reliefUsed then return now < (p.reliefUntil or 0) end
+	p.reliefUsed = true
+	p.reliefUntil = now + 25
+	return true
+end
 
 local function BlindSector(p)
 	local best, bv = 1, math.huge
@@ -354,18 +394,22 @@ end
 local function SeenFromPath(pos)
 	local now = CurTime()
 	local target = pos + vecUp * 40
+	-- each place is looked from once, however often he walked over it: walking back and forth over
+	-- the same few metres must not use up the looks and make every spot count as seen
+	local looked = {}
 	for ply, p in pairs(Prof) do
 		if IsValid(ply) then
-			local last
 			for i = #p.trail, 1, -1 do
 				local tp = p.trail[i]
 				if now - tp.t > 60 then break end
-				if not last or tp.pos:DistToSqr(last) > 40 * 40 then
-					last = tp.pos
+				local cell = math.floor(tp.pos.x / 40) .. " " .. math.floor(tp.pos.y / 40) .. " " .. math.floor(tp.pos.z / 64)
+				if not looked[cell] then
+					looked[cell] = true
 					if tp.pos:DistToSqr(pos) < 2200 * 2200 then
 						if lookBudget <= 0 then return true end
 						lookBudget = lookBudget - 1
-						if not util.TraceLine({start = tp.pos + vecUp * 64, endpos = target, mask = MASK_OPAQUE}).Hit then return true end
+						local tr = BMSZS.Trace({start = tp.pos + vecUp * 64, endpos = target, mask = MASK_OPAQUE})
+						if not tr or not tr.Hit then return true end
 					end
 				end
 			end
@@ -441,9 +485,9 @@ local function FindSpotNear(ply, preferYaw, minD, maxD)
 			local ang = yaw
 			for leg = 1, 3 do
 				local dir = YawDir(ang)
-				local tr = util.TraceHull({start = pos, endpos = pos + dir * math_Rand(minD / 3, maxD / 2.2),
-					mins = Vector(-16, -16, 0), maxs = Vector(16, 16, 36), mask = MASK_NPCSOLID_BRUSHONLY})
-				if tr.StartSolid then break end -- wedged against a wall: stop here, never step through it
+				local tr = BMSZS.Trace({start = pos, endpos = pos + dir * math_Rand(minD / 3, maxD / 2.2),
+					mins = Vector(-16, -16, 0), maxs = Vector(16, 16, 36), mask = MASK_NPCSOLID_BRUSHONLY}, true)
+				if not tr or tr.StartSolid then break end -- wedged against a wall: stop here, never step through it
 				local back = math.min(24, tr.HitPos:Distance(pos))
 				pos = tr.HitPos - dir * back
 				ang = ang + math_Rand(50, 110) * (math_random(2) == 1 and 1 or -1)
@@ -472,11 +516,8 @@ local function OutOfEveryView(pos)
 			local d = ply:GetPos():Distance(pos)
 			if d < 700 then return false end
 			local eye = ply:EyePos()
-			local open = false
-			for _, h in ipairs({8, 40, 64}) do
-				if not util.TraceLine({start = eye, endpos = pos + vecUp * h, mask = MASK_OPAQUE, filter = ply}).Hit then open = true break end
-			end
-			if open then
+			-- the sides count too: a shoulder sticking out past a corner is seen
+			if BMSZS.OpenLine(ply, pos) then
 				if d < 3200 then return false end
 				local to = math.deg(math.atan2(pos.y - eye.y, pos.x - eye.x))
 				if math.abs(math.AngleDifference(to, ply:EyeAngles().y)) < 80 then return false end
@@ -545,31 +586,33 @@ local function EliteClass()
 	return found[math_random(math.max(1, #found))]
 end
 
--- Where a zombie that never saw the player heads: the general area he was in a few seconds ago,
--- or the place where the last loud fight was. Never his exact spot.
-local function RoamGoal(ply, z)
-	local p = GetProf(ply)
+-- Where a zombie that never saw the player heads. Only what this zombie itself could know:
+-- a fight it could actually have heard from where it stands (remembered for 20 s), otherwise it
+-- just shambles around where it is. The players' positions are never used.
+local function RoamGoal(z)
 	local now = CurTime()
-	-- a fight they could actually have heard from where they stand
-	if D.loudPos and now - (D.loudT or 0) < 6 and IsValid(z) and z:GetPos():Distance(D.loudPos) < (D.loudRadius or 0) * 0.8 then
+	if not IsValid(z) then return nil end
+	local zp = z:GetPos()
+	if D.loudPos and now - (D.loudT or 0) < 20 and zp:Distance(D.loudPos) < (D.loudRadius or 0) * 0.8 then
 		return D.loudPos, 350
 	end
-	local back = ply:GetPos()
-	for i = #p.trail, 1, -1 do
-		if now - p.trail[i].t >= 8 then back = p.trail[i].pos break end
-	end
-	return back, 750
+	local a = math_Rand(0, 360)
+	return zp + YawDir(a) * math_Rand(120, 280), 60 -- at most 340 units: a shamble, not a beeline
 end
 
 local function SpawnAt(pos, key, ply, cls)
 	-- spawns scheduled earlier are cancelled once the curve turns down or someone needs help
 	if not Active() then return nil end -- switched off meanwhile: planned spawns are dropped
 	if D.phase == "release" or D.phase == "calm" or D.protect then return nil end
-	-- the view may have changed since the spot was picked
-	if FarSpots[pos] then
-		if not OutOfEveryView(pos) then return nil end
-	elseif BMSZS.SeenByAnyPlayer(pos) then return nil end
 	if DirectorCount() >= CV.director_max:GetInt() then return nil end -- never above the limit, whatever was planned
+	-- The view may have changed since the spot was picked: look again, in the very frame of the spawn.
+	-- Wait until the whole look fits in this frame's trace budget; if it still runs out, it counts as seen.
+	BMSZS.WaitBudget(#player.GetAll() * BMSZS.SEE_PER_PLAYER + 3)
+	if DirectorCount() >= CV.director_max:GetInt() then return nil end -- filled up while waiting
+	local seen
+	if FarSpots[pos] then seen = not BMSZS.NoYield(OutOfEveryView, pos)
+	else seen = BMSZS.NoYield(BMSZS.SeenByAnyPlayer, pos) end
+	if seen then return nil end
 	cls = cls or BMSZS.PickZombieClass()
 	if not cls then return nil end
 	local z = ents.Create(cls)
@@ -585,20 +628,18 @@ local function SpawnAt(pos, key, ply, cls)
 end
 
 -- order a zombie (only if it is free) to walk/run somewhere, slightly scattered
--- (the exact spot is never a player's position: a zombie that has not found anyone only wanders into the area)
+-- (goals come from RoamGoal: what the zombie heard, or its own surroundings)
+-- a plan never outlives a full limit: once it is full, the rest of the plan is dropped
+-- (it must not wait for a free slot and fill it the moment a zombie dies)
+local function Full() return DirectorCount() >= CV.director_max:GetInt() end
+-- an action plans for the free slots there are when it starts, never for slots freed while it runs
+local function FreeSlots() return math.max(0, CV.director_max:GetInt() - DirectorCount()) end
+
 local function Order(z, goal, kind, scatter)
 	if not IsValid(z) or not goal then return end
 	local st = BMSZS.GetZombies()[z]
 	if not st or not BMSZS.Free(z) then return end
 	local g = scatter and BMSZS.Scatter(goal, scatter) or goal
-	for _, ply in ipairs(player.GetAll()) do
-		local pp = ply:GetPos()
-		local d = g:Distance(pp)
-		if d < 350 then
-			local dir = d > 1 and (g - pp):GetNormalized() or (z:GetPos() - pp):GetNormalized()
-			g = BMSZS.Ground(pp + dir * 350)
-		end
-	end
 	BMSZS.Send(z, st, g, kind)
 end
 
@@ -739,53 +780,62 @@ local function ZombieSeen(z)
 	return z.BMSZS3_Seen
 end
 
-local function FreeUnseenZombies(pos, radius)
+-- free zombies that could have heard the last loud fight (within 20 s, inside 80% of its range)
+local function Hearers()
 	local out = {}
+	if not D.loudPos or CurTime() - (D.loudT or 0) > 20 then return out end
+	local r = (D.loudRadius or 0) * 0.8
 	for z in pairs(BMSZS.GetZombies()) do
-		if IsValid(z) and z:Health() > 0 and BMSZS.Free(z) and z:GetPos():Distance(pos) < radius and z:GetPos():Distance(pos) > 900
-			and not ZombieSeen(z) then out[#out + 1] = z end
+		if IsValid(z) and z:Health() > 0 and BMSZS.Free(z) and z:GetPos():Distance(D.loudPos) < r then out[#out + 1] = z end
 	end
 	return out
 end
 
-local A = {} -- pressure actions
+-- a newly placed zombie starts shambling around where it is (or toward a fight it heard).
+-- legs > 1: it keeps shambling, one short leg after another, until something real (a noise, a scent,
+-- a player in sight) takes over. It still knows nothing: every leg is chosen by RoamGoal.
+local function Wander(z, kind, delay, legs)
+	timer.Simple(delay or math_Rand(1, 4), function()
+		if not IsValid(z) or z:Health() <= 0 or IsValid(z:GetEnemy()) then return end
+		local st = BMSZS.GetZombies()[z]
+		if legs and st and st.mode == "travel" and st.kind ~= "drift" then return end -- following something it noticed
+		local g, sc = RoamGoal(z)
+		if g then Order(z, g, kind or "drift", sc) end
+		if legs and legs > 1 then Wander(z, kind, math_Rand(7, 11), legs - 1) end
+	end)
+end
 
--- Idle zombies already in the level start wandering toward the area the player is in
+local A = {} -- pressure actions (each runs as a job: long searches are spread over several frames)
+
+-- Zombies that heard the last fight and are standing idle go and look (only what they really heard)
 A.drift = {
-	can = function(ply, p) return #FreeUnseenZombies(ply:GetPos(), 3500) >= 2 end,
+	can = function(ply, p) return #Hearers() >= 2 end,
 	weight = function() return 3 end,
 	run = function(ply, p)
-		local list = FreeUnseenZombies(ply:GetPos(), 3500)
+		local list = Hearers()
 		local n = math.min(#list, math_random(2, 4))
-		for i = 1, n do local goal, sc = RoamGoal(ply, list[i]) Order(list[i], goal, "drift", sc) end
-		Dbg("dolasma: %d zombi oyuncunun bolgesine dogru yuruyor", n)
+		for i = 1, n do local goal, sc = RoamGoal(list[i]) if goal then Order(list[i], goal, "drift", sc) end end
+		Dbg("dolasma: kavgayi duyan %d zombi bakmaya gidiyor", n)
 		return n > 0
 	end,
 }
 
--- A few zombies appear out of sight, on the side the player watches least, and wander toward his area
+-- A few zombies appear out of sight, on the side the player watches least, and wander where they are
 A.spawn = {
 	can = function(ply, p) return DirectorCount() < CV.director_max:GetInt() end,
 	weight = function() return 3 end,
 	run = function(ply, p)
 		local yaw = SectorYaw(BlindSector(p))
-		local n = math_random(1, 2 + (p.skill > 65 and 1 or 0))
-		local function one()
-			if not IsValid(ply) then return nil end
+		local n = math.min(math_random(1, 2 + (p.skill > 65 and 1 or 0)), FreeSlots())
+		local made = 0
+		for _ = 1, n do
+			if not IsValid(ply) or Full() then break end
 			local pos, key = FindSpot(ply, yaw, 900, 2000)
 			local z = pos and SpawnAt(pos, key, ply)
-			if z then
-				timer.Simple(math_Rand(1, 4), function()
-					if IsValid(ply) then local g, sc = RoamGoal(ply, z) Order(z, g, "drift", sc) end
-				end)
-			end
-			return z
+			if z then made = made + 1 Wander(z) end
 		end
-		local first = one()
-		-- the others a moment apart: the searching is spread out, no hitch
-		for i = 2, n do timer.Simple((i - 1) * 0.3, one) end
-		Dbg("dogurma: %d zombi kor noktada, gorunmeden", n)
-		return first ~= nil
+		Dbg("dogurma: %d zombi kor noktada, gorunmeden", made)
+		return made > 0
 	end,
 }
 
@@ -796,19 +846,18 @@ A.ambush = {
 	run = function(ply, p)
 		local v = ply:GetVelocity()
 		local yaw = math.deg(math.atan2(v.y, v.x))
-		local function one()
-			if not IsValid(ply) then return nil end
+		local made = 0
+		for _ = 1, math.min(math_random(2, 3), FreeSlots()) do
+			if not IsValid(ply) or Full() then break end
 			local pos, key = FindSpot(ply, yaw, 1000, 1800)
-			return pos and SpawnAt(pos, key, ply)
+			if pos and SpawnAt(pos, key, ply) then made = made + 1 end
 		end
-		local first = one()
-		for i = 2, math_random(2, 3) do timer.Simple((i - 1) * 0.3, one) end
-		Dbg("pusu: yolun ilerisinde zombiler bekliyor")
-		return first ~= nil
+		Dbg("pusu: yolun ilerisinde %d zombi bekliyor", made)
+		return made > 0
 	end,
 }
 
--- A horde: they appear far away together, moan (you hear where they are), then come
+-- A horde: they appear far away together, moan (you hear where they are), then set off together
 A.wave = {
 	can = function(ply, p) return CurTime() > D.waveCD and DirectorCount() < CV.director_max:GetInt() - 1 end,
 	weight = function(ply, p)
@@ -826,35 +875,34 @@ A.wave = {
 		local z = SpawnAt(first, key, ply)
 		if not z then return false end
 		group[1] = z
-		-- the rest gather around the first one, out of sight, a moment apart (spreads the work)
-		for i = 2, count do
-			timer.Simple((i - 1) * 0.15, function()
-				if not IsValid(ply) then return end
-				lookBudget = 60
-				for _ = 1, 4 do
-					local c = BMSZS.Ground(first + YawDir(math_Rand(0, 360)) * math_Rand(60, 260))
-					local far = FarSpots[first]
-					if not NearPath(c, far and 1600 or 600) and BMSZS.ClearSpot(c) and util.TraceLine({start = first + vecUp * 30, endpos = c + vecUp * 30, mask = MASK_NPCSOLID_BRUSHONLY}).Fraction > 0.99
-						and (far and OutOfEveryView(c) or not far and not BMSZS.SeenByAnyPlayer(c) and not SeenFromPath(c)) then
-						if far then FarSpots[c] = true end
-						local zz = SpawnAt(c, nil, ply)
-						if zz then group[#group + 1] = zz end
-						return
-					end
+		D.waveCD = CurTime() + 90
+		-- the rest gather around the first one, out of sight
+		local far = FarSpots[first]
+		for _ = 2, count do
+			if Full() then break end
+			lookBudget = 60
+			for _ = 1, 4 do
+				local c = BMSZS.Ground(first + YawDir(math_Rand(0, 360)) * math_Rand(60, 260))
+				local tr = BMSZS.Trace({start = first + vecUp * 30, endpos = c + vecUp * 30, mask = MASK_NPCSOLID_BRUSHONLY})
+				if tr and tr.Fraction > 0.99 and not NearPath(c, far and 1600 or 600) and BMSZS.ClearSpot(c)
+					and (far and OutOfEveryView(c) or not far and not BMSZS.SeenByAnyPlayer(c) and not SeenFromPath(c)) then
+					if far then FarSpots[c] = true end
+					local zz = SpawnAt(c, nil, ply)
+					if zz then group[#group + 1] = zz end
+					break
 				end
-			end)
+			end
 		end
-		-- they moan from where they really are, a few seconds before they come
+		-- they moan from where they really are, a few seconds before they set off
 		for i = 1, 4 do
 			timer.Simple(math_Rand(1.6, 3.4), function() if group[i] then Voice(group[i]) end end)
 		end
 		timer.Simple(5, function()
-			if not IsValid(ply) then return end
-			local g, sc = RoamGoal(ply, group[1])
-			for _, zz in ipairs(group) do Order(zz, g, "director", sc * 0.6) end
+			local g, sc = RoamGoal(group[1])
+			if not g then return end
+			for _, zz in ipairs(group) do Order(zz, g, "director", sc) end
 		end)
-		D.waveCD = CurTime() + 90
-		Dbg("DALGA: %d zombi toplaniyor, once inliyorlar, 5 saniye sonra geliyorlar", count)
+		Dbg("DALGA: %d zombi toplaniyor, once inliyorlar, 5 saniye sonra yola cikiyorlar", #group)
 		return true
 	end,
 }
@@ -874,41 +922,25 @@ A.outage = {
 	end,
 }
 
--- Camper: zombies come from behind; if a closed door is in the way they pound it until it gives
+-- Camper: zombies appear around him on different sides (behind, left, right), never all at one door
 A.campbreak = {
 	can = function(ply, p) return p.camping and p.stress < 60 and CurTime() > D.campCD and DirectorCount() < CV.director_max:GetInt() end,
 	weight = function() return 5 end,
 	run = function(ply, p)
 		local back = ply:EyeAngles().y + 180
+		local sides = {0, 90, -90, 180}
 		local group = {}
-		for i = 1, math_random(2, 4) do
-			local pos, key = FindSpot(ply, back, 900, 1700)
+		local want = math.min(math_random(2, 4), FreeSlots())
+		-- every side is tried until enough have come: one blocked side must not leave them all at one door
+		for i = 1, #sides do
+			if not IsValid(ply) or #group >= want or Full() then break end
+			local pos, key = FindSpot(ply, back + sides[i], 650, 1100) -- close enough to hear him, still unseen
 			local z = pos and SpawnAt(pos, key, ply)
-			if z then group[#group + 1] = z end
+			if z then group[#group + 1] = z Wander(z, nil, nil, 8) end
 		end
 		if #group == 0 then return false end
-		local doors = CV.director_mapchanges:GetBool() and ClosedDoorsNear(ply:GetPos(), 800) or {}
-		local door
-		for _, d in ipairs(doors) do
-			-- a door between the player and the zombies
-			local dc = d:WorldSpaceCenter()
-			if group[1]:GetPos():Distance(dc) < group[1]:GetPos():Distance(ply:GetPos()) then door = d break end
-		end
-		if door then
-			local dc = door:WorldSpaceCenter()
-			local gp = group[1]:GetPos()
-			local front = BMSZS.Ground(dc + (Vector(gp.x, gp.y, dc.z) - dc):GetNormalized() * 45)
-			Breaches[#Breaches + 1] = {door = door, zombies = group, front = front, pounds = 0, need = math_random(3, 6), nextPound = 0, untilT = CurTime() + 90}
-			timer.Simple(1, function() for _, z in ipairs(group) do Order(z, front, "director", 30) end end)
-		else
-			timer.Simple(1, function()
-				if not IsValid(ply) then return end
-				local g, sc = RoamGoal(ply, group[1])
-				for _, z in ipairs(group) do Order(z, g, "drift", math.max(sc, 400)) end
-			end)
-		end
-		D.campCD = CurTime() + 150
-		Dbg("kamp kirici: %d zombi arkadan%s", #group, door and ", kapiyi zorlayacaklar" or "")
+		D.campCD = CurTime() + 75
+		Dbg("kamp kirici: %d zombi farkli yonlerde", #group)
 		return true
 	end,
 }
@@ -922,7 +954,7 @@ A.elite = {
 		local z = pos and SpawnAt(pos, key, ply, EliteClass())
 		if not z then return false end
 		timer.Simple(0.5, function() Voice(z) end)
-		timer.Simple(3, function() if IsValid(ply) then local g, sc = RoamGoal(ply, z) Order(z, g, "director", sc) end end)
+		Wander(z, "director", 3)
 		D.eliteCD = CurTime() + 600
 		Dbg("lider zombi")
 		return true
@@ -941,8 +973,9 @@ R.disperse = function(ply)
 		if IsValid(z) and z:Health() > 0 and BMSZS.Free(z) and not z.BMSZS3_SawPlayer then
 			local zp = z:GetPos()
 			if zp:Distance(pos) > 900 and not ZombieSeen(z) then
-				local away = (zp - pos):GetNormalized()
-				Order(z, zp + away * math_Rand(500, 900), "drift", 250)
+				-- it never saw him, so it cannot know which way is "away": it just shambles off
+				local g, sc = RoamGoal(z)
+				Order(z, g, "drift", sc)
 				n = n + 1
 			end
 		end
@@ -1024,6 +1057,17 @@ local function ChoosePressure(ply, p)
 	return options[#options][1]
 end
 
+-- An action runs as a job: its searches wait for the next frame instead of piling up in one.
+-- Only one action at a time.
+local function RunAction(name, ply, p)
+	if D.job and not D.job.dead then return false end
+	D.job = BMSZS.StartJob(function()
+		local ok = A[name].run(ply, p)
+		if ok ~= false then MarkUsed(name) end
+	end)
+	return true
+end
+
 local function SetPhase(ph, now)
 	D.phase = ph
 	Dbg("asama: %s", ph)
@@ -1058,11 +1102,12 @@ local function Decide(now)
 	local skill = pc.skill
 	D.peakReached = math.max(D.peakReached or 0, S)
 
-	-- someone died less than 90 s ago: no pressure at all, a long calm follows
+	-- someone died less than 45 s ago: no pressure, then a calm (respawning is free: a long rest per death would be
+	-- a rest anyone can buy by jumping off a ledge)
 	local recentDeath = false
 	for _, ply in ipairs(plys) do
 		local lp = GetProf(ply).lastDeath
-		if lp and CurTime() - lp < 90 then recentDeath = true end
+		if lp and CurTime() - lp < 45 then recentDeath = true end
 	end
 	if recentDeath and (D.phase == "build" or D.phase == "peak") then SetPhase("release", now) D.belowSince = nil end
 
@@ -1084,7 +1129,7 @@ local function Decide(now)
 		if S >= D.peakTarget * 0.9 then SetPhase("peak", now)
 		elseif now - D.buildStart > D.buildDur * 1.6 then
 			-- too flat: force a big moment instead of drifting forever
-			if D.lastAction ~= "wave" and not D.hurt and A.wave.can(cold, pc) then A.wave.run(cold, pc) MarkUsed("wave") end
+			if D.lastAction ~= "wave" and not D.hurt and A.wave.can(cold, pc) then RunAction("wave", cold, pc) end
 			SetPhase("peak", now)
 		end
 	elseif D.phase == "peak" then
@@ -1106,8 +1151,8 @@ local function Decide(now)
 	local protect, minHp = false, 1
 	for _, ply in ipairs(plys) do
 		local pp = GetProf(ply)
-		minHp = math.min(minHp, pp.hp)
-		if (pp.hp < M.protect and InDanger(pp)) or (pp.hp < M.protect + 0.2 and pp.stress > 55) then protect = true end
+		if not pp.chronic then minHp = math.min(minHp, pp.hp) end
+		if NeedsProtect(pp, M, now) then protect = true end
 	end
 	D.protect = protect
 	D.hurt = minHp < 0.4
@@ -1122,12 +1167,10 @@ local function Decide(now)
 	end
 
 	-- pressure: only while building or at the peak, never while protecting someone
-	if (D.phase == "build" or D.phase == "peak") and err > 12 and not protect and not recentDeath and now > D.nextAction then
+	if (D.phase == "build" or D.phase == "peak") and err > 12 and not protect and not recentDeath and now > D.nextAction
+		and not (D.job and not D.job.dead) then
 		local name = ChoosePressure(cold, pc)
-		if name then
-			local ok = A[name].run(cold, pc)
-			if ok ~= false then MarkUsed(name) end
-		end
+		if name then RunAction(name, cold, pc) end
 		-- the further below the curve, the sooner the next move
 		local wait = M.spawnEvery * math_Clamp(1.4 - err / 60, 0.5, 1.4)
 		D.nextAction = now + wait
@@ -1141,22 +1184,18 @@ end
 local function Cleanup(now)
 	for z, born in pairs(DZombies) do
 		if not IsValid(z) or z:Health() <= 0 then DZombies[z] = nil
-		elseif now - born > 90 and not IsValid(z:GetEnemy()) then
+		elseif now - born > 60 and not IsValid(z:GetEnemy()) then
 			local far = true
 			for _, ply in ipairs(player.GetAll()) do
 				if ply:GetPos():Distance(z:GetPos()) < 4500 then far = false break end
 			end
-			-- one that stood idle for two minutes (blocked somewhere, lost) also wanders off if nobody is near
-			if not far and now - born > 120 and BMSZS.Free(z) and not z:IsMoving() then
-				z.BMSZS3_IdleSince = z.BMSZS3_IdleSince or now
-				if now - z.BMSZS3_IdleSince > 120 then
-					far = true
-					for _, ply in ipairs(player.GetAll()) do
-						if ply:GetPos():Distance(z:GetPos()) < 2500 then far = false break end
-					end
+			-- one that never found anyone in a minute (blocked somewhere, lost) also goes if nobody is near:
+			-- otherwise a quiet player could fill the limit with lost zombies and freeze the director
+			if not far and now - born > 60 and not z.BMSZS3_SawPlayer and BMSZS.Free(z) then
+				far = true
+				for _, ply in ipairs(player.GetAll()) do
+					if ply:GetPos():Distance(z:GetPos()) < 1500 then far = false break end
 				end
-			else
-				z.BMSZS3_IdleSince = nil
 			end
 			if far and not BMSZS.SeenByAnyPlayer(z:GetPos()) then z:Remove() DZombies[z] = nil end
 		end
@@ -1179,7 +1218,7 @@ timer.Create("BMSZS3_Think", 0.5, 0, function()
 		if ply:Alive() then
 			UpdateProfile(ply, dt)
 			local pp = GetProf(ply)
-			if pp.hp < Mode().protect and InDanger(pp) then lowHp = true end
+			if NeedsProtect(pp, Mode(), now) then lowHp = true end
 		end
 	end
 	if not BMSZS.Director3 then return end
@@ -1217,6 +1256,13 @@ BMSZS.D3Mem = Mem
 BMSZS.D3Actions = A
 BMSZS.D3Relief = R
 BMSZS.D3Zombies = DZombies
+-- for the regression tests: "was this place in view from where he walked?" with a given look budget;
+-- returns the answer and the looks left
+BMSZS.D3SeenFromPath = function(pos, budget)
+	lookBudget = budget or 60
+	local seen = SeenFromPath(pos)
+	return seen, lookBudget
+end
 BMSZS.D3PlayerMem = function() return PlayerMem end
 BMSZS.D3Save = SaveMemory
 BMSZS.D3Load = LoadMemory

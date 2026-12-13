@@ -65,8 +65,88 @@ local function Free(z)
 	return true
 end
 
+---------------------------------------------------------------------------------------------------
+-- Trace budget: the whole addon (both files) does at most TRACE_CAP traces in one server frame.
+-- Long searches run as jobs (coroutines) that wait for the next frame when the budget is spent;
+-- anything else gets nil back and must treat it safely (not seen = no, clear spot = no, ...).
+---------------------------------------------------------------------------------------------------
+local TRACE_CAP = 50
+local traceT, traceN = -1, 0
+local Jobs = setmetatable({}, {__mode = "k"})
+local JobList = {}
+local noYield = false
+
+local function TraceLeft()
+	local now = CurTime()
+	if now ~= traceT then traceT, traceN = now, 0 end
+	return TRACE_CAP - traceN
+end
+
+local function InJob()
+	local co = coroutine.running()
+	return co ~= nil and Jobs[co] == true and not noYield
+end
+
+local function Trace(tr, hull)
+	if TraceLeft() <= 0 then
+		if not InJob() then return nil end
+		repeat coroutine.yield() until TraceLeft() > 0
+	end
+	traceN = traceN + 1
+	if hull then return util.TraceHull(tr) end
+	return util.TraceLine(tr)
+end
+
+-- a job waits until n traces fit in the current frame
+local function WaitBudget(n)
+	n = math.min(n, TRACE_CAP)
+	if not InJob() then return TraceLeft() >= n end
+	while TraceLeft() < n do coroutine.yield() end
+	return true
+end
+
+-- run fn without ever waiting for the next frame (for checks that must happen in the same frame as their result)
+local function NoYield(fn, ...)
+	local old = noYield
+	noYield = true
+	local a, b, c = fn(...)
+	noYield = old
+	return a, b, c
+end
+
+local function ResumeJob(j)
+	local ok, err = coroutine.resume(j.co)
+	if not ok then
+		j.dead = true
+		ErrorNoHalt("[BMS Zombi Duyulari] " .. tostring(err) .. "\n")
+	elseif coroutine.status(j.co) == "dead" then
+		j.dead = true
+	end
+end
+
+local function StartJob(fn)
+	local j = {co = coroutine.create(fn), born = CurTime()}
+	Jobs[j.co] = true
+	ResumeJob(j)
+	if not j.dead then JobList[#JobList + 1] = j end
+	return j
+end
+
+hook.Add("Think", "BMSZS_Jobs", function()
+	if #JobList == 0 then return end
+	local now = CurTime()
+	local keep = {}
+	for _, j in ipairs(JobList) do
+		if not j.dead and now - j.born > 15 then j.dead = true end -- never let a search hang around
+		if not j.dead then ResumeJob(j) end
+		if not j.dead then keep[#keep + 1] = j end
+	end
+	JobList = keep
+end)
+
 local function Ground(pos)
-	local tr = util.TraceLine({start = pos + vecUp * 32, endpos = pos - vecUp * 256, mask = MASK_NPCSOLID_BRUSHONLY})
+	local tr = Trace({start = pos + vecUp * 32, endpos = pos - vecUp * 256, mask = MASK_NPCSOLID_BRUSHONLY})
+	if not tr then return pos end -- no budget left this frame: keep the point as it is
 	return tr.Hit and tr.HitPos or pos
 end
 
@@ -74,6 +154,17 @@ local function Scatter(pos, amount)
 	local a = math_Rand(0, math.pi * 2)
 	local r = math_Rand(amount * 0.3, amount)
 	return Ground(pos + Vector(math.cos(a) * r, math.sin(a) * r, 0))
+end
+
+-- A zombie that only guesses (looking around, tagging along behind another zombie) moves one
+-- short leg at a time toward where it guesses: never a long beeline it could not know about.
+local GUESS_STEP = 380
+local function Step(from, to, maxd)
+	maxd = maxd or GUESS_STEP
+	local d = to - from
+	local len = d:Length()
+	if len <= maxd then return to end
+	return Ground(from + d * (maxd / len))
 end
 
 -- Order a zombie to walk to a position
@@ -127,22 +218,25 @@ local function Noise(pos, radius, kind, source)
 		local zp = z:GetPos()
 		local d = zp:Distance(pos)
 		if d > radius then continue end
-		-- walls muffle sound: if there is no straight line, it carries only 60%
-		if d > radius * 0.6 then
-			local tr = util.TraceLine({start = z:EyePos(), endpos = pos + vecUp * 24, mask = MASK_SOLID_BRUSHONLY})
-			if tr.Hit then continue end
-		end
 		-- already going somewhere more important and recently?
 		if st.mode == "travel" and (KIND_PRIORITY[st.kind] or 0) > prio and now - st.started < 20 then continue end
 		if st.mode == "travel" and st.goal and st.goal:DistToSqr(pos) < 160 * 160 and now - st.started < 6 then continue end
 		count = count + 1
-		local delay = math_Rand(0.1, 0.9)
-		timer.Simple(delay, function()
+		-- walls muffle sound: if there is no straight line, it carries only 60%
+		-- (checked when the zombie reacts, spread over the next second, not all in this frame)
+		local muffled = d > radius * 0.6
+		local function React()
 			if not IsValid(z) or not Free(z) then return end
+			if muffled then
+				local tr = Trace({start = z:EyePos(), endpos = pos + vecUp * 24, mask = MASK_SOLID_BRUSHONLY})
+				if not tr then timer.Simple(0, React) return end -- no budget left this frame: next frame
+				if tr.Hit then return end
+			end
 			Moan(z, 3)
 			Send(z, st, pos, kind, math.Clamp(d * 0.1, 60, 220))
 			if On("swarm") then NearbyFollow(z, st.goal) end
-		end)
+		end
+		timer.Simple(math_Rand(0.1, 0.9), React)
 	end
 	if count > 0 then Debug("%s sesi (%d birim): %d zombi geliyor", kind, math.floor(radius), count) end
 	-- feed the outbreak director
@@ -166,7 +260,8 @@ NearbyFollow = function(leader, goal, range, chance)
 		timer.Simple(math_Rand(0.6, 1.8), function()
 			if not IsValid(z) or not Free(z) or st.mode == "travel" then return end
 			Moan(z, 4)
-			Send(z, st, goal, "swarm", 260)
+			-- it only sees the leader walk off: it follows one leg in that direction
+			Send(z, st, Step(z:GetPos(), Scatter(goal, 260)), "swarm")
 		end)
 	end
 end
@@ -366,8 +461,8 @@ local function TickFlashlights()
 			local toZ = (zp - eye):GetNormalized()
 			-- the beam pointing at it is seen from far away, the glow from up close
 			if aim:Dot(toZ) < 0.75 and d > 650 then continue end
-			local tr = util.TraceLine({start = zp, endpos = eye, mask = MASK_OPAQUE, filter = {z, ply}})
-			if tr.Hit then continue end
+			local tr = Trace({start = zp, endpos = eye, mask = MASK_OPAQUE, filter = {z, ply}})
+			if not tr or tr.Hit then continue end -- no budget: looked at next time
 			st.lightCD = CurTime() + 6
 			Moan(z, 2)
 			Send(z, st, ply:GetPos(), "light", 120)
@@ -484,7 +579,7 @@ local function TickZombie(z, st, now)
 		z.NextWanderTime = now + 2
 		if now > st.nextPoint and not z:IsMoving() then
 			st.nextPoint = now + math_Rand(3, 6)
-			GoTo(z, Scatter(st.center, 380))
+			GoTo(z, Step(z:GetPos(), Scatter(st.center, 380)))
 			Moan(z, 6)
 		end
 	elseif mode == "door" then
@@ -553,17 +648,46 @@ local function DirectorCount()
 	return n
 end
 
+-- Can any living player see any part of a zombie standing here? The whole body counts, not only its
+-- middle: the centre line and both edges of the body as seen from each player's eye.
+-- Out of trace budget = counted as seen (nothing appears).
+local SEE_CENTER = {8, 40, 72}
+local SEE_EDGE = {12, 68}
+-- the four sides of the body at waist height: between the centre and the edges, so a narrow gap
+-- (a door seen at a slant) that shows only part of the body is not missed
+local SEE_SIDES = {Vector(14, 0, 36), Vector(-14, 0, 36), Vector(0, 14, 36), Vector(0, -14, 36)}
+local SEE_PER_PLAYER = #SEE_CENTER + #SEE_SIDES + #SEE_EDGE * 2
+-- Is there an open line from this player's eye to any part of a body standing at pos
+-- (feet, waist, head, and both sides)? No budget left counts as open.
+local function OpenLine(ply, pos)
+	local eye = ply:EyePos()
+	for _, h in ipairs(SEE_CENTER) do
+		local tr = Trace({start = eye, endpos = pos + vecUp * h, mask = MASK_OPAQUE, filter = ply})
+		if not tr or not tr.Hit then return true end
+	end
+	for _, o in ipairs(SEE_SIDES) do
+		local tr = Trace({start = eye, endpos = pos + o, mask = MASK_OPAQUE, filter = ply})
+		if not tr or not tr.Hit then return true end
+	end
+	local side = Vector(eye.y - pos.y, pos.x - eye.x, 0)
+	if side:LengthSqr() > 1 then
+		side:Normalize()
+		side = side * 20
+		for _, h in ipairs(SEE_EDGE) do
+			for _, sgn in ipairs({1, -1}) do
+				local tr = Trace({start = eye, endpos = pos + side * sgn + vecUp * h, mask = MASK_OPAQUE, filter = ply})
+				if not tr or not tr.Hit then return true end
+			end
+		end
+	end
+	return false
+end
+
 local function SeenByAnyPlayer(pos)
 	for _, ply in ipairs(player.GetAll()) do
 		if not ply:Alive() then continue end
-		local eye = ply:EyePos()
 		if ply:GetPos():Distance(pos) < 700 then return true end
-		if eye:Distance(pos) < 6000 then
-			for _, h in ipairs({8, 40, 64}) do
-				local tr = util.TraceLine({start = eye, endpos = pos + vecUp * h, mask = MASK_OPAQUE, filter = ply})
-				if not tr.Hit then return true end
-			end
-		end
+		if ply:EyePos():Distance(pos) < 12000 and OpenLine(ply, pos) then return true end
 	end
 	return false
 end
@@ -571,7 +695,8 @@ end
 local HULL_MIN, HULL_MAX = Vector(-16, -16, 0), Vector(16, 16, 72)
 local function ClearSpot(pos)
 	if bit.band(util.PointContents(pos + vecUp * 10), CONTENTS_WATER) ~= 0 then return false end
-	local tr = util.TraceHull({start = pos + vecUp * 4, endpos = pos + vecUp * 6, mins = HULL_MIN, maxs = HULL_MAX, mask = MASK_NPCSOLID})
+	local tr = Trace({start = pos + vecUp * 4, endpos = pos + vecUp * 6, mins = HULL_MIN, maxs = HULL_MAX, mask = MASK_NPCSOLID}, true)
+	if not tr then return false end -- no budget: not known to be clear
 	return not tr.StartSolid and not tr.Hit
 end
 
@@ -596,7 +721,8 @@ local function FindSpawnSpot()
 			local ang = math_Rand(0, math.pi * 2)
 			for leg = 1, 3 do
 				local dir = Vector(math.cos(ang), math.sin(ang), 0)
-				local tr = util.TraceHull({start = pos, endpos = pos + dir * math_Rand(400, 900), mins = Vector(-16, -16, 0), maxs = Vector(16, 16, 36), mask = MASK_NPCSOLID_BRUSHONLY})
+				local tr = Trace({start = pos, endpos = pos + dir * math_Rand(400, 900), mins = Vector(-16, -16, 0), maxs = Vector(16, 16, 36), mask = MASK_NPCSOLID_BRUSHONLY}, true)
+				if not tr then break end
 				pos = tr.HitPos - dir * 24
 				ang = ang + math_Rand(math.pi / 3, math.pi * 2 / 3) * (math_random(2) == 1 and 1 or -1)
 			end
@@ -759,5 +885,13 @@ BMSZS.SeenByAnyPlayer = SeenByAnyPlayer
 BMSZS.PickZombieClass = PickZombieClass
 BMSZS.IsOurZombie = IsOurZombie
 BMSZS.Debug = Debug
+BMSZS.Trace = Trace
+BMSZS.TraceLeft = TraceLeft
+BMSZS.OpenLine = OpenLine
+BMSZS.SEE_PER_PLAYER = SEE_PER_PLAYER
+BMSZS.WaitBudget = WaitBudget
+BMSZS.NoYield = NoYield
+BMSZS.StartJob = StartJob
+BMSZS.TRACE_CAP = TRACE_CAP
 
 print("[BMS Zombi Duyulari] yuklendi")
