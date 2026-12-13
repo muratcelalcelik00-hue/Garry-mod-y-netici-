@@ -43,6 +43,7 @@ Başlangıç (eklentiye dokunulmadan): `SONUC: 12 test, 5 hata, 5 uyarı` — 02
 | D15 | **Temizlik**: 60 sn'de kimseyi bulamamış, görünmeyen ve her oyuncudan 1500 birimden uzak yönetici zombisi silinir (önce: 2 dk hareketsiz + 2500). | Sessiz oyuncu sınırı kayıp zombilerle doldurup yöneticiyi donduruyordu. Test 5. |
 | D16 | **Plan sınırla biter**: her eylem başlarken boş yer kadar zombi planlar (`FreeSlots`); sınır dolunca planın kalanı düşer (`Full`). | Sınır doluyken bekleyen bir plan, zombiler ölür ölmez aynı anda 3 zombi doğuruyordu. Test 9. |
 | D17 | Test kancası `BMSZS.D3SeenFromPath(pos, budget)` (oyun davranışını değiştirmez). | Kalıcı K07. |
+| D18 | **Ölen zombinin yeri 3 sn dolu sayılır** (`SLOT_HOLD`, `DirectorCount`). Test kancası `BMSZS.D3Count`. | Son zombi öldükten 0,2 sn sonra yeni bir dalga yerleri aynı anda dolduruyordu; ölümsüz oyuncuyu bulamayan bu zombiler sınırı 180 sn kilitledi (test 9, yaklaşık binde bir oyun). Kalıcı K08. |
 
 ## Sahte dünya: `tests/lib/world.lua` (ölçü değil, GMod'a uygunluk)
 
@@ -64,6 +65,7 @@ Testlerin kendisi, botlar, harita ve ölçüm kodu değişmedi.
 | K05 Yürüyen oyuncu tehdit | Oyuncunun kendi yürümesi tehdit sayılıyordu (D5). |
 | K06 Ölüm dinlenmesi | Tekrar tekrar ölmek yeni dinlenme kazandırıyordu (D3). |
 | K07 Gidip gelen iz | İleri geri iz bakış bütçesini tüketiyordu (D6). |
+| K08 Ölen zombinin yeri | Ölen zombinin yeri aynı anda yeniden dolduruluyordu (D18). |
 
 ## glualint
 

@@ -14,4 +14,5 @@ return {
 	"K05_yuruyen_oyuncu_tehdit",
 	"K06_olum_dinlenmesi",
 	"K07_gidip_gelen_iz",
+	"K08_olen_zombinin_yeri",
 }

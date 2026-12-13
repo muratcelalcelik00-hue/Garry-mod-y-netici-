@@ -568,10 +568,18 @@ BMSZS.D3 = D
 
 local DZombies = {} -- director spawned zombies
 
+-- A slot freed by a death stays taken for a few seconds: "kill the last one and a new one appears at once"
+-- would show the player there is a counter behind the horde.
+local SLOT_HOLD = 3
+local Held = {} -- times director zombies died
+
 local function DirectorCount()
-	local n = 0
+	local now, n = CurTime(), 0
 	for z in pairs(DZombies) do
-		if IsValid(z) and z:Health() > 0 then n = n + 1 else DZombies[z] = nil end
+		if IsValid(z) and z:Health() > 0 then n = n + 1 else DZombies[z] = nil Held[#Held + 1] = now end
+	end
+	for i = #Held, 1, -1 do
+		if now - Held[i] < SLOT_HOLD then n = n + 1 else table.remove(Held, i) end
 	end
 	return n
 end
@@ -1183,7 +1191,7 @@ end
 -- forgotten, far away director zombies are removed so the cap is not wasted
 local function Cleanup(now)
 	for z, born in pairs(DZombies) do
-		if not IsValid(z) or z:Health() <= 0 then DZombies[z] = nil
+		if not IsValid(z) or z:Health() <= 0 then DZombies[z] = nil Held[#Held + 1] = now
 		elseif now - born > 60 and not IsValid(z:GetEnemy()) then
 			local far = true
 			for _, ply in ipairs(player.GetAll()) do
@@ -1258,6 +1266,7 @@ BMSZS.D3Relief = R
 BMSZS.D3Zombies = DZombies
 -- for the regression tests: "was this place in view from where he walked?" with a given look budget;
 -- returns the answer and the looks left
+BMSZS.D3Count = DirectorCount -- for tests: director zombies plus slots still held after a death
 BMSZS.D3SeenFromPath = function(pos, budget)
 	lookBudget = budget or 60
 	local seen = SeenFromPath(pos)
